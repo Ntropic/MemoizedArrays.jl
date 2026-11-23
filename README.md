@@ -17,8 +17,6 @@
 
 ## Install
 
-Install with Julia's package manager:
-
 ```julia
 using Pkg
 Pkg.add("MemoizedArrays")
@@ -36,12 +34,7 @@ values[2, 3]  # Compute on first access.
 values[2, 3]  # Reuses the stored result.
 ```
 
-The map specifies the value type, domain and coordinate lookup; the cache controls retention.
-
-
 ## Core idea
-
-Each array combines two components:
 
 - **Cache:** generation and eviction strategy.
   - `MemoizedArray`: retain every generated value.
@@ -85,19 +78,8 @@ tasks = [Threads.@spawn sum(handles[q][i, 3] for i in 1:100) for q in 1:n]
 fetch.(tasks)
 ```
 
-Alternatively, use `with_queue` to give each worker task a caller that it reuses
-across many runs. The queue is claimed once and released when the block finishes:
+To claim a queue for the duration of a task, use `with_queue`. [Concurrent LRU guide](docs/src/guide.md#concurrent-lrumemoizedarray)
 
-```julia
-tasks = [
-    Threads.@spawn begin
-        with_queue(shared) do caller
-            [sum(caller[i, 3] for i in 1:100) for run in 1:100]
-        end
-    end for _ in 1:n
-]
-fetch.(tasks)
-```
 ## Author
 
 Michael Schilling

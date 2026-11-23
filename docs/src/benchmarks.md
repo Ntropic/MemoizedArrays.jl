@@ -1,51 +1,48 @@
 # Benchmarks
 
-All values are ns/request. Each request consumes one element of a preconfigured 4×4 matrix
-in a scalar checksum; compilation and setup are outside timing.
+MemoizedArrays 0.2.0 on Julia 1.13.4, Ryzen 9 7950X. Times are median wall-clock **ns/request**
+over 15 rounds unless noted. The eight-caller column divides elapsed time on eight pinned
+cores by total requests. Each LRU caller has its own queue. Runs use `likely_repeat=false`
+and 8 × 8 tree leaves with `cache_last_leaf=true` unless specified.
 
-## Results
+## Warm reads and cold fills
 
-| Map | Cache | Read: serial | Read: 8 callers | Generate: serial | Generate: 8 callers |
+Reads cycle through cached coordinates for 128 passes. Fills generate 32,768 values in an
+empty cache. Each request consumes one element of a prebuilt 4 × 4 matrix. Flat maps use
+one dimension. Trees read from the central 8 × 8 leaf and fill across a 512 × 512 domain.
+
+| Map | Cache | Read · serial | Read · 8 callers | Fill · serial | Fill · 8 callers |
 |---|---|---:|---:|---:|---:|
-| `ArrayMap` | `MemoizedArray` | 0.80 | **0.088 (9.1×)** | 5.0 | **0.49 (10.2×)** |
-| `ArrayMap` | `LRUMemoizedArray` | 2.9 | **0.53 (5.5×)** | 3.2 | **1.4 (2.3×)** |
-| `ExpandingArrayMap` | `MemoizedArray` | 1.3 | **0.16 (8.1×)** | 5.5 | **0.77 (7.1×)** |
-| `ExpandingArrayMap` | `LRUMemoizedArray` | 3.7 | **0.72 (5.1×)** | 4.6 | **2.5 (1.8×)** |
-| `DictMap` | `MemoizedArray` | 2.7 | **0.44 (6.1×)** | 25 | **23 (1.1×)** |
-| `DictMap` | `LRUMemoizedArray` | 5.2 | **1.1 (4.7×)** | 41 | **33 (1.2×)** |
-| `RadixMap` | `MemoizedArray` | 5.3 | **0.64 (8.3×)** | 24 | **5.3 (4.5×)** |
-| `RadixMap` | `LRUMemoizedArray` | 7.1 | **1.1 (6.5×)** | 63 | **46 (1.4×)** |
-| `SubtreeRadixMap` | `MemoizedArray` | 1.8 | **0.30 (6.0×)** | 33 | **5.2 (6.3×)** |
-| `SubtreeRadixMap` | `LRUMemoizedArray` | 3.9 | **0.73 (5.3×)** | 77 | **44 (1.8×)** |
+| `ArrayMap` | `MemoizedArray` | 0.747 | 0.0827 | 4.96 | 0.479 |
+| `ArrayMap` | `LRUMemoizedArray` | 2.6 | 0.422 | 3.79 | 1.07 |
+| `ExpandingArrayMap` | `MemoizedArray` | 1.26 | 0.158 | 4.91 | 0.713 |
+| `ExpandingArrayMap` | `LRUMemoizedArray` | 3.63 | 0.573 | 4.76 | 1.71 |
+| `DictMap` | `MemoizedArray` | 2.63 | 0.428 | 23.4 | 20.4 |
+| `DictMap` | `LRUMemoizedArray` | 4.83 | 1.05 | 22.2 | 24 |
+| `RadixMap` | `MemoizedArray` | 5.01 | 0.815 | 29.5 | 7.35 |
+| `RadixMap` | `LRUMemoizedArray` | 6.97 | 0.778 | 34.2 | 14.8 |
+| `SubtreeRadixMap` | `MemoizedArray` | 1.69 | 0.328 | 24.8 | 7.35 |
+| `SubtreeRadixMap` | `LRUMemoizedArray` | 3.32 | 0.706 | 38.5 | 14.7 |
 
-`Read` is a warmed cyclic lookup. `Generate` fills missing entries; for LRU caches it starts
-full and therefore includes replacement. Tree generation uses spread requests and includes
-structural path creation. Parentheses show serial throughput divided by eight-caller throughput.
-Recorded on Julia 1.13.0 and a Ryzen 9 7950X with 15 rotated rounds.
+## Consecutive reads of the same coordinate
 
-## Reproduce
+One pinned caller, concurrent LRU, unbounded 2D `SubtreeRadixMap`, capacity 4,096,
+8 × 8 leaves, `cache_last_leaf=true`. Enabling `likely_repeat` checks the newest queue
+entry first. Ranges show the medians of two 35-round runs with 262,144 warm reads per round.
+
+| Warm access pattern | `likely_repeat=false` | `likely_repeat=true` |
+|---|---:|---:|
+| Repeat one coordinate | 2.93–2.94 | 1.33 |
+| Four consecutive reads per coordinate in one leaf | 3.10–3.15 | 2.03–2.06 |
+| Cycle through 64 coordinates in one leaf | 3.84–3.86 | 4.19–4.20 |
+| Cycle through 4,096 coordinates across leaves | 5.04–5.41 | 5.25–5.26 |
+
+## Run locally
+
+Run the default fixed-array benchmarks from the project root.
 
 ```sh
-# Fixed-array baseline: warm hit, cold fill, and LRU churn.
-julia --startup-file=no --compiled-modules=existing --project=. -t 8 benchmark.jl
-
-# Tree overview: radix versus subtree routing, structural creation, and LRU churn.
-QUEUE_CASES=radix-serial,radix,subtree-serial,subtree,subtree-lru-serial,subtree-lru \
-    QUEUE_OPERATIONS=read-central,generate-structural,evict-spread \
-    julia --startup-file=no --compiled-modules=existing --project=. -t 8 benchmark.jl
-
-# Bulk array interface: contiguous and strided 128×64 selections.
-julia --project=. benchmark/slices.jl
+julia --project=. -t 8 benchmark.jl
 ```
 
-The harness reports wall-clock ns/request, start skew, and overlap for one and eight
-callers. Use `QUEUE_CALLERS=1` for a single-caller run. `QUEUE_ROUNDS=15` is the default.
-`QUEUE_CAPACITY` and `QUEUE_EVICT_COUNT` control the LRU workload sizes.
-
-`benchmark/nested_generators.jl` is a focused allocation/compiler diagnostic for nested
-generator captures. It is intentionally separate from the overview above.
-
-![Spread requests and central-leaf requests](assets/tree-sampling.svg)
-
-Squares represent tree leaves; green marks the central leaf. Equal-size dots show the
-central and spread request patterns.
+Use `QUEUE_CASES` and `QUEUE_OPERATIONS` to select workloads.

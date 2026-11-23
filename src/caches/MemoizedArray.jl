@@ -67,25 +67,21 @@ end
 
 @inline function cache_get(cache::MemoizedArray{V,N,M}, lookup, indices::Tuple) where {V,N,M<:ConcurrentTreeMap}
     key, routing, ref, _ = lookup
-    if ref !== nothing
-        stored = slot_entry(ref)
-        if stored isa concurrent_value_type(V)
-            return decode_value(V, stored)
-        end
-    end
-    return concurrent_tree_miss!(cache, ref, indices...)
+    stored = ref === nothing ? EMPTY : slot_entry(ref)
+    stored isa concurrent_value_type(V) && return decode_value(V, stored)
+    return concurrent_tree_miss!(cache, ref, key, routing, stored)
 end
 
 # Passing memory and offset keeps the cold call from boxing the hot slot reference.
-@inline concurrent_tree_miss!(cache, ref, indices...) = concurrent_tree_miss!(cache,
-    ref === nothing ? nothing : ref.mem, ref === nothing ? 0 : Core.memoryrefoffset(ref), indices...)
+@inline concurrent_tree_miss!(cache, ref, key, routing, stored) = concurrent_tree_miss!(cache,
+    ref === nothing ? nothing : ref.mem, ref === nothing ? 0 : Core.memoryrefoffset(ref), key, routing, stored)
 
-@noinline function concurrent_tree_miss!(cache::MemoizedArray{V,N}, mem, address::Int, indices::Vararg{Int,N}) where {V,N}
-    ref = mem === nothing ? nothing : memoryref(mem, address)
-    if ref === nothing
-        ref = map_reserve!(cache.map, indices, cache_routing(cache, indices))
+@noinline function concurrent_tree_miss!(cache::MemoizedArray, mem, address::Int, key, routing, stored)
+    if mem === nothing
+        ref = map_reserve!(cache.map, key, routing)
+        return concurrent_generate!(cache, ref, key)
     end
-    return concurrent_generate!(cache, ref, indices)
+    return concurrent_generate!(cache, memoryref(mem, address), key, stored)
 end
 
 @inline function cache_get(cache::MemoizedArray{V,N,M}, lookup, indices::Tuple) where {V,N,M<:ConcurrentDictMap}
@@ -118,8 +114,7 @@ end
     return concurrent_generate!(cache, ref, indices)
 end
 
-@inline function concurrent_generate!(cache::MemoizedArray{V}, ref, indices) where V
-    stored = slot_entry(ref)
+@inline function concurrent_generate!(cache::MemoizedArray{V}, ref, indices, stored=slot_entry(ref)) where V
     if stored === EMPTY
         claimed = claim_slot!(ref, EMPTY, GENERATING)
         if claimed.success

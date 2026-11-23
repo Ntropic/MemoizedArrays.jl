@@ -119,6 +119,7 @@ mapslot(map, key) = MemoizedArrays.map_slot(map, key, MemoizedArrays.map_routing
 
 function check_private_queues(cache)
     resident = 0
+    memberships = zeros(Int, length(first(cache.eviction.queues).positions.mem))
     for q in cache.eviction.queues
         positions = zeros(UInt32,length(q.positions.mem))
         index,previous = q.oldest,q.oldest
@@ -127,6 +128,8 @@ function check_private_queues(cache)
             entry = q.entries[index]
             @test positions[entry.id] == 0
             positions[entry.id] = index
+            @test JA.private_live(JA.private_state(entry))
+            memberships[entry.id] += 1
             previous,index = index,q.links.mem[2Int(index)]
         end
         @test previous == q.newest
@@ -143,8 +146,15 @@ function check_private_queues(cache)
             end
         end
     end
+    for q in cache.eviction.queues, entry in q.pool
+        @test JA.private_members(q, JA.private_state(entry)) == memberships[entry.id]
+    end
     @test resident == JA.resident_count(cache)
-    @test resident == count(key->isready(cache,key),1:length(cache))
+    mapped = count(CartesianIndices(axes(cache))) do coordinate
+        entry = JA.entry(cache, JA.cache_key(cache, Tuple(coordinate)))
+        entry isa JA.SharedLRUEntry && !entry.explicit
+    end
+    @test resident == mapped
     @test resident <= sum(q.capacity for q in cache.eviction.queues)
 end
 

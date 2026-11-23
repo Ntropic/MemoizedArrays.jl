@@ -1,18 +1,19 @@
 # Geometry becomes type information before the cache chooses its entry layout.
-struct RadixMapConfig{V,D,B,C} <: MapConfig{V}
+struct RadixMapConfig{V,D,B,C,LastLeaf} <: MapConfig{V}
     domain::D
 end
 
-struct SubtreeRadixMapConfig{V,D,B,C} <: MapConfig{V}
+struct SubtreeRadixMapConfig{V,D,B,C,LastLeaf} <: MapConfig{V}
     domain::D
 end
 
-@inline function Base.getproperty(config::Union{RadixMapConfig{V,D,B,C},SubtreeRadixMapConfig{V,D,B,C}}, name::Symbol) where {V,D,B,C}
+@inline function Base.getproperty(config::Union{RadixMapConfig{V,D,B,C,LastLeaf},SubtreeRadixMapConfig{V,D,B,C,LastLeaf}}, name::Symbol) where {V,D,B,C,LastLeaf}
     name === :block_shape && return B
     name === :center && return C
+    name === :cache_last_leaf && return LastLeaf
     return getfield(config, name)
 end
-Base.propertynames(::Union{RadixMapConfig,SubtreeRadixMapConfig}, private::Bool=false) = (:domain, :block_shape, :center)
+Base.propertynames(::Union{RadixMapConfig,SubtreeRadixMapConfig}, private::Bool=false) = (:domain, :block_shape, :center, :cache_last_leaf)
 
 tree_axis(axis) = axis isa AxisExtent ? axis : AxisExtent(first(axis), last(axis))
 
@@ -51,10 +52,12 @@ end
 @inline prepared_entry(leaf::TreeLeaf, state::Tuple) = slot_entry(map_slot(leaf.values, state[3], nothing))
 
 """
-    RadixMap{T}(domain; block_shape, center=0.5)
+    RadixMap{T}(domain; block_shape, center=0.5, cache_last_leaf=true)
 
 Radix-tree lookup. `block_shape` gives branch and leaf slot dimensions,
 one power of two ≥ 2 per axis. `center` is `0.5` or `-0.5`.
+Concurrent LRU queue handles reuse their last leaf for reads and readiness checks.
+Set `cache_last_leaf=false` to disable this shortcut.
 """
 struct RadixMap{T,N,BlockShape,D,E,PositiveCenter} <: SparseMap{T,N}
     roots::ArrayMap{TreeNode{T,N},1}
@@ -63,10 +66,10 @@ struct RadixMap{T,N,BlockShape,D,E,PositiveCenter} <: SparseMap{T,N}
 end
 
 """
-    SubtreeRadixMap{T}(domain; block_shape, center=0.5)
+    SubtreeRadixMap{T}(domain; block_shape, center=0.5, cache_last_leaf=true)
 
 Radix lookup with shortcuts around zero; every domain axis must contain zero.
-Geometry follows `RadixMap`.
+Geometry and the per-queue `cache_last_leaf` option follow `RadixMap`.
 """
 struct SubtreeRadixMap{T,N,BlockShape,D,E,Levels,PositiveCenter} <: SparseMap{T,N}
     roots::ArrayMap{TreeNode{T,N},1}
@@ -75,18 +78,18 @@ struct SubtreeRadixMap{T,N,BlockShape,D,E,Levels,PositiveCenter} <: SparseMap{T,
     zero_path::NTuple{Levels,Int}
 end
 
-function RadixMap{V}(domain::VT; block_shape, center=0.5) where V
+function RadixMap{V}(domain::VT; block_shape, center=0.5, cache_last_leaf::Bool=true) where V
     domain = map(tree_axis, map(axis_domain, Tuple(domain)))
     block_shape = Tuple(block_shape)
     center = positive_center(center) ? 0.5 : -0.5
-    return RadixMapConfig{V,typeof(domain),block_shape,center}(domain)
+    return RadixMapConfig{V,typeof(domain),block_shape,center,cache_last_leaf}(domain)
 end
 
-function SubtreeRadixMap{V}(domain::VT; block_shape, center=0.5) where V
+function SubtreeRadixMap{V}(domain::VT; block_shape, center=0.5, cache_last_leaf::Bool=true) where V
     domain = map(tree_axis, map(axis_domain, Tuple(domain)))
     block_shape = Tuple(block_shape)
     center = positive_center(center) ? 0.5 : -0.5
-    return SubtreeRadixMapConfig{V,typeof(domain),block_shape,center}(domain)
+    return SubtreeRadixMapConfig{V,typeof(domain),block_shape,center,cache_last_leaf}(domain)
 end
 
 const TreeMap{T,N,B} = Union{RadixMap{T,N,B},SubtreeRadixMap{T,N,B}}
@@ -299,22 +302,22 @@ Base.@constprop :aggressive function SubtreeRadixMap(::Type{T}, ranges::Tuple{Va
 end
 
 Base.@constprop :aggressive function make_cache_map(kind, ::Type{V}, config::RadixMapConfig;
-    concurrent::Bool=false, capacity::Int=0) where V
+    concurrent::Bool=false, capacity::Int=0, queues::Int=1) where V
     domain = config.domain
     length(config.block_shape) == length(domain) || throw(DimensionMismatch("block_shape must have one width per domain axis"))
     if concurrent
-        return concurrent_tree_map(kind, V, domain, config; capacity), domain
+        return concurrent_tree_map(kind, V, domain, config; capacity, queues), domain
     end
     E, empty = map_entry(kind, V, NTuple{length(domain),Int}, config)
     return RadixMap(E, domain, config.block_shape, empty; center=config.center), domain
 end
 
 Base.@constprop :aggressive function make_cache_map(kind, ::Type{V}, config::SubtreeRadixMapConfig;
-    concurrent::Bool=false, capacity::Int=0) where V
+    concurrent::Bool=false, capacity::Int=0, queues::Int=1) where V
     domain = config.domain
     length(config.block_shape) == length(domain) || throw(DimensionMismatch("block_shape must have one width per domain axis"))
     if concurrent
-        return concurrent_tree_map(kind, V, domain, config; capacity), domain
+        return concurrent_tree_map(kind, V, domain, config; capacity, queues), domain
     end
     E, empty = map_entry(kind, V, NTuple{length(domain),Int}, config)
     return SubtreeRadixMap(E, domain, config.block_shape, empty; center=config.center), domain

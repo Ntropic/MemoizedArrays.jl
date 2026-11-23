@@ -4,9 +4,7 @@
 CurrentModule = MemoizedArrays
 ```
 
-`*Map{T}(domain; options...)` returns a map configuration; `T` is required. Pass it to `MemoizedArray(generator, map)`
-or `LRUMemoizedArray(generator, map; capacity)`. Each cache allocates its own map.
-See [Examples](../examples.md) for use.
+Map constructors take the element type `T` and a domain. Each cache allocates its own storage from that configuration.
 
 ## ArrayMap
 
@@ -20,7 +18,7 @@ ArrayMap
 ExpandingArrayMap
 ```
 
-See the [expansion example](../examples.md#ExpandingArrayMap).
+See the [expansion guide](../guide.md#ExpandingArrayMap).
 
 ## Tree maps
 
@@ -29,7 +27,7 @@ RadixMap
 SubtreeRadixMap
 ```
 
-See the [radix examples](../examples.md#RadixMap).
+See the [radix map guide](../guide.md#RadixMap).
 
 ## DictMap
 

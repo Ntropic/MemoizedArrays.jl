@@ -4,7 +4,7 @@
 CurrentModule = MemoizedArrays
 ```
 
-Signatures and docstrings are grouped below. For recipes, see [Examples](examples.md).
+For worked examples, see the [User guide](guide.md).
 `T` in map constructors is the generated value type.
 
 | API | Contents |

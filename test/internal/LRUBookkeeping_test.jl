@@ -1,3 +1,44 @@
+@testset "Optional scalar lookup of the newest LRU entry" begin
+    for config in pinned_configs(Any), concurrent in (false, true), enabled in (false, true)
+        calls = Ref(0)
+        cache = LRUMemoizedArray(config; capacity=2, queues=concurrent ? 2 : 1,
+                concurrent, likely_repeat=enabled) do i
+            calls[] += 1
+            i == 0 ? nothing : [i]
+        end
+        reader = concurrent ? queue_handle(cache, 1) : cache
+        @test JA.last_entry(reader, (0,)) === nothing
+        @test reader[0] === generate!(reader, CartesianIndex(0)) === nothing
+        @test (JA.last_entry(reader, (0,)) !== nothing) == enabled
+        @test calls[] == 1
+        value = reader[8]
+        @test view(reader, 8:8)[1] === value
+        @test JA.last_entry(reader, (0,)) === nothing
+        @test_throws BoundsError reader[-1]
+        if concurrent
+            other = queue_handle(cache, 2)
+            @test JA.last_entry(other, (8,)) === nothing
+            @test other[8] === value
+            @test reader[9] == [9] && other[8] === value
+            @test_throws ArgumentError (other[8] = :pinned)
+        else
+            reader[8] = :pinned
+            @test JA.last_entry(reader, (8,)) === nothing
+            @test reader[8] === :pinned
+        end
+        @test calls[] == (concurrent ? 3 : 2)
+    end
+
+    # These coordinates have the same unchecked linear address on a 2×2 map.
+    for concurrent in (false, true)
+        cache = LRUMemoizedArray(+, ArrayMap{Int}((0:1, 0:1)); capacity=1, queues=1,
+            concurrent, likely_repeat=true)
+        reader = concurrent ? queue_handle(cache, 1) : cache
+        @test reader[0, 1] == 1
+        @test_throws BoundsError reader[2, 0]
+    end
+end
+
 @testset "Serial tree queue reentrant admission and entry reuse" begin
     for Config in (RadixMap, SubtreeRadixMap), conversion in (false, true)
         owner, entered = Ref{Any}(), Ref(false)
@@ -105,20 +146,42 @@ end
     @test cache.eviction.count == 3 && !isready(cache, 1)
 end
 
-@testset "Private LRU last-access eviction and reusable incarnations" begin
+@testset "Private LRU positions fit the local quota" begin
+    for (quota, P) in ((65_535, UInt16), (65_536, UInt32))
+        cache = LRUMemoizedArray(identity, ArrayMap{Int}((quota + 1,));
+            concurrent=true, capacity=2quota, queues=2)
+        first_queue, second_queue = queue_handles(cache)
+        q = second_queue.queue
+        @test eltype(q.positions.mem) === P
+        @test isconcretetype(eltype(cache.eviction.queues))
+        for key in 1:quota
+            second_queue[key]
+        end
+        entry = JA.entry(cache, quota)
+        @test entry.id isa UInt32 && entry.id > typemax(UInt16)
+        @test q.positions.mem[entry.id] == quota
+        @test first_queue[quota] == quota && first_queue.queue.positions.mem[entry.id] == 1
+        @test second_queue[1] == 1 && second_queue[quota+1] == quota+1
+        @test isready(cache, quota) && !isready(cache, 2)
+    end
+end
+
+@testset "Private LRU shared membership and reusable incarnations" begin
     cache = LRUMemoizedArray(identity, ArrayMap{Int}((32,)); concurrent=true, capacity=4, queues=2)
     a,b = queue_handle(cache,1),queue_handle(cache,2)
     @test (@inferred a[1]) == 1
     @test a[2] == 2 && b[1] == 1
     retained = JA.entry(cache,1)
     victim = JA.entry(cache,2)
-    version = JA.private_state(victim)
+    version = JA.private_incarnation(a.queue, JA.private_state(victim))
+    @test a[1] == 1 && a[2] == 2 # A read key 1 last, and B still retains it.
     @test a[3] == 3
-    @test JA.entry(cache,1) === retained # queue 2 most recently read it
+    @test JA.entry(cache,1) === retained
     @test !isready(cache,2) && JA.entry(cache,3) === victim
-    @test JA.private_state(victim) != version
+    @test JA.private_incarnation(a.queue, JA.private_state(victim)) != version
     @test b[3] == 3 && a[4] == 4 && a[5] == 5
     @test isready(cache,3) # queue 1 dropped its reference; queue 2 protects it
+    @test b[6] == 6 && !isready(cache,1) # B now drops its last membership.
     check_private_queues(cache)
 
     # A read can evict without generating: retain the freed entry for reuse.
@@ -126,19 +189,16 @@ end
     a,b = queue_handle(cache,1),queue_handle(cache,2)
     a[1]; b[2]
     old = JA.entry(cache,1)
-    oldversion = JA.private_state(old)
+    oldversion = JA.private_incarnation(a.queue, JA.private_state(old))
     @test a[2] == 2 && !isready(cache,1)
     @test JA.private_state(old) & 3 == 2
     @test a[3] == 3 && JA.entry(cache,3) === old
-    @test !JA.private_reclaim!(cache,b.cache.eviction.queues[2],old,oldversion)
-    @test !first(JA.private_snapshot(old,1)) # retained pointer cannot return key 3 for key 1
+    @test !JA.private_matches(a.queue,JA.private_state(old),oldversion)
+    @test !JA.private_join!(cache,b.queue,old,1) # retained pointer cannot return key 3 for key 1
     @test isready(cache,3)
     check_private_queues(cache)
-    # Delayed recency writes from an old incarnation are harmless hints. They
-    # must not pin the replacement on behalf of a queue that never read it.
-    @atomic :monotonic old.last_access = oldversion | UInt64(2)
     @test a[4] == 4 && !isready(cache,3)
-    @test JA.private_state(old) & 3 == 2 # another free entry served key 4
+    @test !JA.private_join!(cache,b.queue,old,3)
     check_private_queues(cache)
 
     # A full queue replaces membership while another queue protects the value.
@@ -148,7 +208,7 @@ end
     @test a[3] == 3 && isready(cache,1)
     check_private_queues(cache)
 
-    # Dropping stale membership must leave the object's newer incarnation live.
+    # Dropping one membership leaves the other's entries intact.
     cache = LRUMemoizedArray(identity, ArrayMap{Int}((16,)); concurrent=true, capacity=4, queues=2)
     a,b = queue_handle(cache,1),queue_handle(cache,2)
     a[1]; a[2]; b[1]; b[3]; a[1]; a[4]; a[5]
@@ -156,25 +216,24 @@ end
     @test b[4] == 4 && JA.entry(cache,5) === replacement
     check_private_queues(cache)
 
-    # Same object and same map key can recur; a stale incarnation must still
-    # fail before the unconditional map-slot deletion after an entry claim.
+    # The same object can return to the same map key with a new incarnation.
     cache = LRUMemoizedArray(identity, ArrayMap{Int}((4,)); concurrent=true, capacity=1, queues=1)
     a = queue_handle(cache,1)
     @test a[1] == 1
     old = JA.entry(cache,1)
-    oldversion = JA.private_state(old)
     q = cache.eviction.queues[1]
+    oldversion = JA.private_incarnation(q, JA.private_state(old))
     position = q.positions.mem[old.id]
     @test a[2] == 2 && a[1] == 1
     @test JA.entry(cache,1) === old && q.positions.mem[old.id] == position
-    @test JA.private_state(old) != oldversion
-    @test !JA.private_reclaim!(cache,q,old,oldversion)
+    @test JA.private_incarnation(q, JA.private_state(old)) != oldversion
+    @test !JA.private_matches(q,JA.private_state(old),oldversion)
     @test JA.entry(cache,1) === old && a[1] == 1
     check_private_queues(cache)
 end
 
 @testset "Private LRU remembered reads across entry reuse" begin
-    for V in (Int,Vector{Int}), replacement_key in (1,4)
+    for V in (Int,Vector{Int})
         values = V === Int ? collect(101:108) : [[i,10i] for i in 1:8]
         calls = zeros(Int,8)
         generator = i -> begin
@@ -187,33 +246,30 @@ end
         @test a[1] === values[1]
         @test b[2] === values[2]
         entry = JA.entry(cache,1)
-        position = qa.positions.mem[entry.id]
-        version = qa.incarnations.mem[position]
+        version = JA.private_incarnation(qa, JA.private_state(entry))
         @test a[1] === values[1] # already remembered by this queue
         @test calls[1] == 1
         @test qb.positions.mem[entry.id] == 0
         @test b[1] === values[1] # present in the map, absent from this queue
         @test calls[1] == 1 && qb.positions.mem[entry.id] != 0
 
-        # Queue b frees and reuses this exact object; queue a retains its old
-        # position and incarnation, for either the old key or a different key.
-        @test b[3] === values[3]
+        # A drops its membership before B drops the last one and reuses the entry.
+        @test a[3] === values[3]
+        @test JA.entry(cache,1) === entry && qa.positions.mem[entry.id] == 0
+        replacement_key = 4
         @test b[replacement_key] === values[replacement_key]
         @test JA.entry(cache,replacement_key) === entry
-        @test qa.positions.mem[entry.id] == position
-        @test qa.incarnations.mem[position] == version
-        replacement_version = JA.private_state(entry)
+        @test qa.positions.mem[entry.id] == 0
+        replacement_version = JA.private_incarnation(qa, JA.private_state(entry))
         @test replacement_version != version
         generated = sum(calls)
         @test a[replacement_key] === values[replacement_key]
-        @test qa.incarnations.mem[position] == replacement_version
+        @test qa.positions.mem[entry.id] != 0
         @test a[replacement_key] === values[replacement_key]
+        @test JA.private_members(qa,JA.private_state(entry)) == 2
         @test sum(calls) == generated
-        if replacement_key != 1
-            @test !isready(cache,1)
-            @test a[1] === values[1] # never return the replacement key's value
-            @test calls[1] == 2
-        end
+        @test a[1] === values[1]
+        @test calls[1] == 2
         check_private_queues(cache)
     end
 end
@@ -225,24 +281,7 @@ end
     @test a.queue.count == a.queue.capacity
     @test a.queue.free_count == a.queue.capacity
     @test a[3] == 3
-    @test !isready(cache, 1)
-    check_private_queues(cache)
-end
-
-@testset "Private LRU free entry retains local membership" begin
-    cache = LRUMemoizedArray(identity, ArrayMap{Int}((16,)); capacity=4, concurrent=true, queues=2)
-    a, b = queue_handle(cache, 1), queue_handle(cache, 2)
-    a[1]; b[2]; b[3]; a[2]; a[3]; b[4]; a[4]; b[4]; b[3]; a[6]; b[6]
-    q = a.queue
-    entry = q.free[q.free_count]
-    version = JA.private_state(entry)
-    position = q.positions.mem[entry.id]
-    @test version & 3 == 2
-    @test position != 0
-    @test a[7] == 7
-    @test JA.entry(cache, 7) === entry
-    @test q.positions.mem[entry.id] == position
-    @test q.incarnations.mem[position] == (version & ~(q.step - 1)) + q.step
+    @test isready(cache, 1) # Queue B retained its membership.
     check_private_queues(cache)
 end
 
@@ -255,6 +294,15 @@ end
     request_allocations(handle,3) # compile eviction path
     @test request_allocations(handle,4) == 0
     @test request_allocations(handle,4) == 0
+
+    for Map in (RadixMap, SubtreeRadixMap), remember in (true, false)
+        config = Map{typeof(value)}((0:16,); block_shape=(8,), cache_last_leaf=remember)
+        tree = LRUMemoizedArray(Returns(value), config; concurrent=true, capacity=4, queues=1)
+        handle = queue_handle(tree,1)
+        request_allocations(handle,1)
+        @test request_allocations(handle,2) == 0
+        @test request_allocations(handle,2) == 0
+    end
 end
 
 @testset "Dictionary LRU uses preallocated entries directly" begin
@@ -318,9 +366,9 @@ end
         request_allocations(h,2)
         @test request_allocations(h,3) == 0
         @test request_allocations(h,4) == 0
-        h[4] = payload
+        h[6] = payload
         @test request_allocations(h,5) == 0
-        @test h[1] === h[4] === payload
+        @test h[1] === h[6] === payload
     end
 end
 
@@ -334,10 +382,16 @@ end
         @test JA.resident_count(cache) == 0
         retained = handle[1]
         old = JA.entry(cache,JA.cache_key(cache,(1,)))
+        if concurrent
+            @test_throws ArgumentError handle[1] = [999]
+            @test JA.entry(cache,JA.cache_key(cache,(1,))) === old
+            @test handle[2] == [2] && handle[3] == [3]
+            @test !isready(cache,1)
+        end
         handle[CartesianIndex(1)] = [101]
         pin = JA.entry(cache,JA.cache_key(cache,(1,)))
         @test pin !== old && pin.explicit && !old.explicit
-        @test JA.resident_count(cache) == 0
+        @test JA.resident_count(cache) == (concurrent ? 2 : 0)
         handle[1] = [102]
         @test JA.entry(cache,JA.cache_key(cache,(1,))) !== pin
         generated = [handle[i] for i in 2:128]

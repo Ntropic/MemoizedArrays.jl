@@ -9,7 +9,11 @@ const workers = Threads.nthreads()
 const cpu_offset = parse(Int,get(ENV,"QUEUE_CPU_OFFSET","0"))
 const treecases = ("array2d-serial", "array2d", "radix-serial", "radix", "subtree-serial", "subtree",
     "array2d-lru-serial", "array2d-lru", "radix-lru-serial", "radix-lru", "subtree-lru-serial", "subtree-lru")
-const treeoperations = Tuple(Symbol.(("read-central", "read-spread", "generate-central", "generate-existing", "generate-structural", "evict-central", "evict-spread")))
+const replacement_operations = Tuple(Symbol.(("existing-keep", "existing-prune", "new-keep", "new-prune", "collapse")))
+const mixed_operations = (:miss0, :miss1, :miss5)
+const shared_operations = (Symbol("join-shared"), Symbol("read-shared"))
+const repeat_operations = Tuple(Symbol.(("same-coordinate", "four-per-coordinate", "cycle-leaf", "cycle-patch")))
+const treeoperations = Tuple(Symbol.(("read-central", "read-leaf", "ready-leaf", "read-spread", "generate-central", "generate-existing", "generate-structural", "evict-central", "evict-spread")))
 
 @inline function consume(reader::R, keys::K, repeats) where {R,K}
     checksum = 0.0
@@ -24,18 +28,26 @@ struct Job{R,K,P}
     repeats::Int
     warm::Bool
     prepare::P
-    deadline::Base.RefValue{UInt64}
+    starting::Threads.Atomic{Int}
     ready::Channel{Nothing}
     start::Base.Event
 end
 function run_job(job::Job)
-    job.prepare()
-    if job.warm
-        consume(job.reader, job.keys, 1)
+    prepared = false
+    try
+        job.prepare()
+        if job.warm
+            consume(job.reader, job.keys, 1)
+        end
+        prepared = true
+    finally
+        # A failed job still counts as arriving at both barriers.
+        prepared || Threads.atomic_sub!(job.starting, 1)
+        put!(job.ready, nothing)
     end
-    put!(job.ready, nothing)
     wait(job.start)
-    while time_ns() < job.deadline[]
+    Threads.atomic_sub!(job.starting, 1)
+    while job.starting[] != 0
         GC.safepoint()
     end
     begin_ns = time_ns()
@@ -50,14 +62,13 @@ function run_sample(readers, keys, repeats, warm, prepare, inboxes, outboxes)
     callers = length(readers)
     requests = sum(length,keys) * repeats
     ready, start = Channel{Nothing}(callers), Base.Event()
-    deadline = Ref(UInt64(0))
+    starting = Threads.Atomic{Int}(callers)
     for w in 1:callers
-        put!(inboxes[w], Job(readers[w], keys[w], repeats, warm, prepare(w), deadline, ready, start))
+        put!(inboxes[w], Job(readers[w], keys[w], repeats, warm, prepare(w), starting, ready, start))
     end
     for _ in 1:callers
         take!(ready)
     end
-    deadline[]=time_ns()+UInt64(2_000_000)
     notify(start)
     result = [take!(outboxes[w]) for w in 1:callers]
     for outcome in result
@@ -92,24 +103,36 @@ function produce(inboxes,outboxes)
     flush(stdout)
     try
         for operation in operations, callers in parse.(Int,split(get(ENV,"QUEUE_CALLERS","1,8"),','))
+            compare_repeat = operation in repeat_operations
             selected = filter(cases) do name
+                if compare_repeat || operation in replacement_operations || operation in mixed_operations || operation in shared_operations || operation === Symbol("generate-isolated")
+                    return name in ("radix-lru", "subtree-lru")
+                end
                 !(callers > 1 && endswith(name, "serial")) &&
                     (name in treecases ? operation in treeoperations : operation in (:read, :generate, :evict)) &&
                     (!startswith(string(operation), "evict") || occursin("lru", name))
             end
-            samples = [[] for _ in selected]
+            settings = compare_repeat ? (false, true) : (false,)
+            comparisons = [(name, likely_repeat) for name in selected for likely_repeat in settings]
+            samples = [[] for _ in comparisons]
             for iteration in 0:rounds
                 GC.gc(false)
-                for index in circshift(collect(eachindex(selected)), iteration)
-                    result = sample(selected[index], callers, operation, inboxes, outboxes)
+                for index in circshift(collect(eachindex(comparisons)), iteration)
+                    name, likely_repeat = comparisons[index]
+                    result = if compare_repeat
+                        tree_repeat_sample(name, callers, operation, likely_repeat, inboxes, outboxes)
+                    else
+                        sample(name, callers, operation, inboxes, outboxes)
+                    end
                     if iteration > 0
                         push!(samples[index], result)
                     end
                 end
             end
-            for (name, rows) in zip(selected, samples)
+            for ((name, likely_repeat), rows) in zip(comparisons, samples)
                 times = first.(rows)
-                println("| ",name," | ",operation," | ",callers," | ",round(median(times);sigdigits=3),
+                label = compare_repeat ? "$name likely_repeat=$likely_repeat" : name
+                println("| ",label," | ",operation," | ",callers," | ",round(median(times);sigdigits=3),
                     " [",round(quantile(times,.25);sigdigits=3),",",round(quantile(times,.75);sigdigits=3),
                     "] | ",round(100median(getindex.(rows,2));digits=2),
                     "% | ",count(row->row[3],rows),"/",length(rows)," |")

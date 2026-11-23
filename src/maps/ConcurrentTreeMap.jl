@@ -3,26 +3,27 @@
 # LRU leaves reserve their lifetime through publication and detach only once empty.
 abstract type ConcurrentTreeNode{T,N} end
 
-# Structural insertion shares the tree; pruning and shortcut maintenance exclude
-# insertions briefly. Neither mode is held while generating or reading values.
+# Insertions and bottom-level removals share the tree. Branch collapse and
+# shortcut maintenance need exclusive access. Reads and generators use neither.
 mutable struct TreeStructure <: Base.AbstractLock
     const writer_lock::ReentrantLock
-    @atomic inserting::Int
-    @atomic pruning::Bool
+    @atomic shared::Int
+    @atomic exclusive::Union{Task,Nothing}
     depth::Int
+    const parallel_pruning::Bool
 end
-TreeStructure() = TreeStructure(ReentrantLock(), 0, false, 0)
+TreeStructure(parallel_pruning::Bool=true) = TreeStructure(ReentrantLock(), 0, nothing, 0, parallel_pruning)
 
 function Base.lock(gate::TreeStructure)
     lock(gate.writer_lock)
     if gate.depth == 0
-        @atomic :sequentially_consistent gate.pruning = true
+        @atomic :sequentially_consistent gate.exclusive = current_task()
         try
-            while (@atomic :sequentially_consistent gate.inserting) != 0
+            while (@atomic :sequentially_consistent gate.shared) != 0
                 yield()
             end
         catch
-            @atomic :sequentially_consistent gate.pruning = false
+            @atomic :sequentially_consistent gate.exclusive = nothing
             unlock(gate.writer_lock)
             rethrow()
         end
@@ -33,26 +34,29 @@ end
 
 function Base.unlock(gate::TreeStructure)
     gate.depth -= 1
-    gate.depth == 0 && (@atomic :sequentially_consistent gate.pruning = false)
+    gate.depth == 0 && (@atomic :sequentially_consistent gate.exclusive = nothing)
     unlock(gate.writer_lock)
     return nothing
 end
 
-function tree_inserting(f, gate::TreeStructure)
+function with_shared_structure(f, gate::TreeStructure)
     while true
-        while @atomic :sequentially_consistent gate.pruning
+        owner = @atomic :sequentially_consistent gate.exclusive
+        if owner !== nothing
+            owner === current_task() && return f()
             yield()
+            continue
         end
-        @atomic :sequentially_consistent gate.inserting += 1
-        if !(@atomic :sequentially_consistent gate.pruning)
+        @atomic :sequentially_consistent gate.shared += 1
+        if (@atomic :sequentially_consistent gate.exclusive) === nothing
             break
         end
-        @atomic :sequentially_consistent gate.inserting -= 1
+        @atomic :sequentially_consistent gate.shared -= 1
     end
     try
         return f()
     finally
-        @atomic :sequentially_consistent gate.inserting -= 1
+        @atomic :sequentially_consistent gate.shared -= 1
     end
 end
 
@@ -92,6 +96,7 @@ end
 struct ConcurrentSubtreeRadixMap{T,N,BlockShape,D,Levels,PositiveCenter,L,R} <: SparseMap{T,N}
     roots::GenericMemoryRef{:atomic,ConcurrentTreeNode{T,N},Core.CPU}
     empty_node::L
+    central_leaf::L
     empty::Empty
     domain::D
     structural::TreeStructure
@@ -132,11 +137,15 @@ end
     return (node::typeof(store.empty_node)).prefix
 end
 @inline root_index(::ConcurrentRadixMap, encoded) = 1
-@inline root_index(store::ConcurrentSubtreeRadixMap{T,N}, encoded) where {T,N} =
-    tree_level(store, ntuple(i -> encoded[i] ⊻ tree_offset(store)[i], Val(N))) + 1
+@inline function root_index(store::ConcurrentSubtreeRadixMap{T,N,B}, encoded) where {T,N,B}
+    zero = tree_offset(store)
+    difference = ntuple(i -> encoded[i] ⊻ zero[i], Val(N))
+    all(ntuple(i -> difference[i] < UInt(B[i]), Val(N))) && return 1
+    return tree_level(store, difference) + 1
+end
 @inline root_link(store::ConcurrentTreeMap) = @inbounds memoryref(store.roots, length(store.roots.mem))
 
-Base.@constprop :aggressive function concurrent_tree_map(kind::Type{K}, ::Type{V}, domain::NTuple{N,Any}, config::Union{RadixMapConfig,SubtreeRadixMapConfig}; capacity::Int=0) where {K,V,N}
+Base.@constprop :aggressive function concurrent_tree_map(kind::Type{K}, ::Type{V}, domain::NTuple{N,Any}, config::Union{RadixMapConfig,SubtreeRadixMapConfig}; capacity::Int=0, queues::Int=1) where {K,V,N}
     block = config.block_shape
     block_length(block, 2)
     positive = positive_center(config.center)
@@ -145,14 +154,15 @@ Base.@constprop :aggressive function concurrent_tree_map(kind::Type{K}, ::Type{V
         T = Union{Empty,Generating,GenerationFailure,S}
         retention, registry = nothing, nothing
     else
-        T = Union{Empty,Generating,GenerationFailure,GenerateWait{S},SharedLRUEntry{S,NTuple{N,Int}}}
+        T = Union{Empty,Generating,GenerationFailure,GenerateWait{S},shared_entry_type(S, NTuple{N,Int})}
         retention = TreeRetention(typemin(Int))
         registry = Memory{ConcurrentLeafSlot{T,N,TreeRetention}}(undef, capacity)
     end
     empty = ConcurrentTreeLeaf{T,N,typeof(retention)}(ntuple(_ -> UInt(0), Val(N)), memoryref(AtomicMemory{T}(undef, 0)), retention)
+    structural = TreeStructure(queues > 1)
     if config isa RadixMapConfig
         roots = memoryref(empty_map(ConcurrentTreeNode{T,N}, (1,), empty, Val(true), Val(:nocheck)))
-        return ConcurrentRadixMap{T,N,block,typeof(domain),positive,typeof(empty),typeof(registry)}(roots, empty, EMPTY, domain, TreeStructure(), registry)
+        return ConcurrentRadixMap{T,N,block,typeof(domain),positive,typeof(empty),typeof(registry)}(roots, empty, EMPTY, domain, structural, registry)
     end
     if any(axis -> !(first(axis) <= 0 <= last(axis)), domain)
         throw(ArgumentError("SubtreeRadixMap requires every domain axis to contain zero"))
@@ -161,27 +171,28 @@ Base.@constprop :aggressive function concurrent_tree_map(kind::Type{K}, ::Type{V
     zero = tree_offset(block, positive)
     zero_path = ntuple(i -> tree_address(block, zero, i - 1), Val(levels))
     roots = memoryref(empty_map(ConcurrentTreeNode{T,N}, (levels,), empty, Val(true), Val(:nocheck)))
-    store = ConcurrentSubtreeRadixMap{T,N,block,typeof(domain),levels,positive,typeof(empty),typeof(registry)}(
-        roots, empty, EMPTY, domain, TreeStructure(), zero_path, registry)
-    central = tree_leaf(store, zero)
+    central = tree_leaf(T, block, zero, registry === nothing ? nothing : TreeRetention(0))
     for index in eachindex(roots.mem)
         slot_publish!(@inbounds(memoryref(roots, index)), central)
     end
-    return store
+    return ConcurrentSubtreeRadixMap{T,N,block,typeof(domain),levels,positive,typeof(empty),typeof(registry)}(
+        roots, empty, central, EMPTY, domain, structural, zero_path, registry)
 end
 
-function tree_leaf(store::ConcurrentTreeMap{T,N}, encoded) where {T,N}
+tree_leaf(store::ConcurrentTreeMap{T}, encoded) where T =
+    tree_leaf(T, block_shape(store), encoded, store.registry === nothing ? nothing : TreeRetention(0))
+
+function tree_leaf(::Type{T}, block::NTuple{N,Int}, encoded, retention::R) where {T,N,R}
     # Boxed atomic slots occupy one pointer each. Keep the allocation as the
     # MemoryRef owner and select its first cache-line-aligned slot.
-    count = prod(block_shape(store))
+    count = prod(block)
     width = sizeof(Ptr{Cvoid})
     values = empty_map(T, (count + 64 ÷ width - 1,), EMPTY, Val(true), Val(:nocheck))
     reference = GC.@preserve values begin
         offset = Int((-UInt(pointer(values))) & UInt(63)) ÷ width
         memoryref(values, offset + 1)
     end
-    retention = store.registry === nothing ? nothing : TreeRetention(0)
-    return ConcurrentTreeLeaf{T,N,typeof(retention)}(tree_prefix(store, encoded, 0), reference, retention)
+    return ConcurrentTreeLeaf{T,N,R}(tree_prefix(block, encoded, 0), reference, retention)
 end
 
 function tree_branch(store::ConcurrentTreeMap{T,N}, encoded, level::Int) where {T,N}
@@ -218,10 +229,10 @@ end
     tree_find(store, route[1], route[2], Val(true))
 
 @inline function tree_find(store::ConcurrentTreeMap{T,N}, encoded, index::Int, location::Val=Val(false)) where {T,N}
-    node = slot_entry(@inbounds memoryref(store.roots, index))
     if store isa ConcurrentSubtreeRadixMap && index == 1
-        return tree_result(node::typeof(store.empty_node), tree_address(store, encoded, 0), location)
+        return tree_result(store.central_leaf, tree_address(store, encoded, 0), location)
     end
+    node = slot_entry(@inbounds memoryref(store.roots, index))
     expectedlevel = store isa ConcurrentSubtreeRadixMap ? max(index - 1, node_level(node)) :
         tree_level(store, ntuple(_ -> typemax(UInt), Val(N)))
     while node !== store.empty_node
@@ -284,11 +295,12 @@ end
     map_reserve!(store, key, route[1], location)
 
 @noinline function map_reserve!(store::ConcurrentTreeMap{T,N}, key, encoded, location::Val=Val(false)) where {T,N}
-    leaf = tree_leaf(store, encoded)
     slot, refresh = if store.registry === nothing
-        tree_cas_insert!(store, encoded, leaf, location)
+        tree_cas_insert!(store, encoded, nothing, location)
     else
-        tree_inserting(store.structural) do
+        # Allocate before entering the shared section so branch collapse can proceed.
+        leaf = tree_leaf(store, encoded)
+        with_shared_structure(store.structural) do
             tree_cas_insert!(store, encoded, leaf, location)
         end
     end
@@ -300,20 +312,21 @@ end
     return slot
 end
 
-# Memoized never detaches nodes; LRU's shared insertion phase excludes pruning.
-# A retained child reference stays reachable when another caller inserts an
-# ancestor. Only the contested child slot needs a CAS.
+# A branch stays reachable across concurrent insertions, even if a new ancestor
+# appears above it. A direct child leaf can retire before the caller claims it.
 function tree_cas_insert!(store::ConcurrentTreeMap{T,N}, encoded, leaf, location) where {T,N}
     link, parent, address = root_link(store), nothing, 1
     expectedlevel = tree_level(store, ntuple(_ -> typemax(UInt), Val(N)))
     while true
         node = slot_entry(link)
         if node === store.empty_node
+            leaf === nothing && (leaf = tree_leaf(store, encoded))
             replacement = leaf
         elseif node_level(node) != expectedlevel &&
                 !tree_matches(store, encoded, node_prefix(store, node), node_level(node))
             prefix = node_prefix(store, node)
             level = tree_level(store, ntuple(i -> prefix[i] ⊻ encoded[i], Val(N)))
+            leaf === nothing && (leaf = tree_leaf(store, encoded))
             replacement = tree_branch(store, encoded, level)
             tree_add_child!(replacement, tree_address(store, prefix, level), node)
             tree_add_child!(replacement, tree_address(store, encoded, level), leaf)
@@ -351,8 +364,7 @@ end
 @inline slot_entry(location::ConcurrentLeafSlot) = slot_entry(location.reference)
 
 @inline permanent_leaf(::ConcurrentRadixMap, leaf) = false
-@inline permanent_leaf(store::ConcurrentSubtreeRadixMap, leaf) =
-    leaf.prefix == tree_prefix(store, tree_offset(store), 0)
+@inline permanent_leaf(store::ConcurrentSubtreeRadixMap, leaf) = leaf === store.central_leaf
 
 @inline function reserve_leaf!(leaf::ConcurrentTreeLeaf{T,N,TreeRetention}) where {T,N}
     # The negative range keeps a detached leaf detached while concurrent failed
@@ -363,10 +375,10 @@ end
     return false
 end
 
-@inline function release_leaf!(store, leaf)
+@inline function release_leaf!(store, leaf, ::Val{Defer}=Val(false)) where Defer
     permanent_leaf(store, leaf) && return nothing
     remaining = @atomic :acquire_release leaf.retention.count -= 1
-    remaining == 0 && retire_leaf!(store, leaf)
+    !Defer && remaining == 0 && retire_leaf!(store, leaf)
     return nothing
 end
 
@@ -395,6 +407,16 @@ end
 # Keep that location across generation. Entry state stays exclusive until publication.
 @inline function managed_publish!(store::ConcurrentTreeMap, location::ConcurrentLeafSlot, stored, outcome)
     if stored isa SharedLRUEntry
+        # A read can leave an empty leaf attached. Its old registry slot bounds
+        # pending retirements by capacity and stays owned until this entry is reused.
+        # GenericMemory's Int method checks an uninitialized slot without throwing.
+        if isassigned(store.registry, Int(stored.id))
+            previous = @inbounds store.registry[stored.id].leaf
+            if previous !== location.leaf && !permanent_leaf(store, previous) &&
+                    (@atomic :acquire previous.retention.count) == 0
+                retire_leaf!(store, previous)
+            end
+        end
         @inbounds store.registry[stored.id] = location
     end
     return managed_publish!(location.reference, stored, outcome)
@@ -402,15 +424,62 @@ end
 
 # Entry ownership already excludes another eviction of this mapping. A new
 # generation can reserve this leaf immediately after the slot becomes empty.
-function remove_mapping!(store::ConcurrentTreeMap, entry)
+function remove_mapping!(store::ConcurrentTreeMap, entry, defer::Val=Val(false))
     location = @inbounds store.registry[entry.id]
     slot_publish!(location.reference, EMPTY)
-    release_leaf!(store, location.leaf)
+    release_leaf!(store, location.leaf, defer)
     return nothing
+end
+
+# A level-one child cannot gain an intervening branch. Find a candidate as a
+# reader so a removal requiring branch collapse can proceed directly to the writer.
+function try_detach_leaf!(store, leaf)
+    node = slot_entry(root_link(store))
+    while node isa ConcurrentTreeBranch
+        address = tree_address(store, leaf.prefix, node.level)
+        link = @inbounds memoryref(node.children, address)
+        child = slot_entry(link)
+        if child === leaf
+            node.level == 1 || return false
+            (@atomic :monotonic node.used) > 2 || return false
+            store isa ConcurrentSubtreeRadixMap && address == zero_child(store, node) && return false
+            parent = node
+            return with_shared_structure(store.structural) do
+                try_detach_child!(store, parent, link, address, leaf)
+            end
+        end
+        node = child
+    end
+    return false
+end
+
+function try_detach_child!(store, parent, link, address, leaf)
+    # A collapsed parent has one child forever. A successful decrement therefore
+    # proves this parent is still attached and reserves two surviving children.
+    used = @atomic :monotonic parent.used
+    while used > 2
+        claim = @atomicreplace :monotonic :monotonic parent.used used => (used - 1)
+        if claim.success
+            # The link can only be reused after this leaf is permanently retired.
+            retired = @atomicreplace :acquire_release :acquire leaf.retention.count 0 => typemin(Int)
+            if retired.success
+                slot_publish!(link, store.empty_node)
+                @atomic :monotonic parent.occupied ⊻= address
+            else
+                @atomic :monotonic parent.used += 1
+            end
+            return true
+        end
+        used = claim.old
+    end
+    return false
 end
 
 @noinline function retire_leaf!(store::ConcurrentTreeMap, leaf)
     permanent_leaf(store, leaf) && return nothing
+    if store.structural.parallel_pruning && try_detach_leaf!(store, leaf)
+        return nothing
+    end
     lock(store.structural) do
         claimed = @atomicreplace :acquire_release :acquire leaf.retention.count 0 => typemin(Int)
         claimed.success || return nothing

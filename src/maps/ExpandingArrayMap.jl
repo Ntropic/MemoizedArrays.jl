@@ -54,7 +54,7 @@ function make_cache_map(kind, ::Type{V}, config::ExpandingArrayMapConfig;
         Stored = if kind === MemoizedEntry
             Union{Empty,Generating,GenerationFailure,Relocated,S}
         else
-            Union{Empty,Generating,GenerationFailure,GenerateWait{S},Relocated,SharedLRUEntry{S,NTuple{length(domain),Int}}}
+            Union{Empty,Generating,GenerationFailure,GenerateWait{S},Relocated,shared_entry_type(S, NTuple{length(domain),Int})}
         end
         return ConcurrentExpandingArrayMap(Stored, map(length, domain), map(first, domain), config.increment), domain
     end
@@ -283,8 +283,8 @@ end
     end
 end
 
-@inline function remove_mapping!(map::ConcurrentExpandingArrayMap, entry)
-    key = @atomic :acquire entry.key
+@inline function remove_mapping!(map::ConcurrentExpandingArrayMap{T,N}, entry) where {T,N}
+    key = (@atomic :acquire entry.key)::NTuple{N,Int}
     allocation = current_allocation(map)
     slot = ExpandingSlot(map, allocation, allocation_slot(allocation, key), key)
     # Entry ownership prevents another request from replacing this mapping.

@@ -36,7 +36,10 @@ Base.length(cache::SparseArray) = domain_length(cache.map.domain)
 Base.IndexStyle(::Type{<:AbstractMemoizedArray}) = IndexCartesian()
 Base.similar(cache::AbstractMemoizedArray, ::Type{T}, dims::Dims) where T = Array{T}(undef, dims)
 
+@inline last_entry(::AbstractMemoizedArray, indices) = nothing
 Base.@propagate_inbounds function Base.getindex(cache::AbstractMemoizedArray{V,N}, indices::Vararg{Int,N}) where {V,N}
+    stored = last_entry(cache, indices)
+    stored === nothing || return ready_value(cache, stored)::V
     return cache_get(cache, indices)::V
 end
 Base.@propagate_inbounds function cache_get(cache::AbstractMemoizedArray{V}, indices::Tuple) where V
@@ -98,6 +101,8 @@ end
 
 @inline function tree_view_get(view::TreeView{V}, key) where V
     cache = parent(view)
+    stored = @inbounds last_entry(cache, key)
+    stored === nothing || return ready_value(cache, stored)::V
     routing = cache_routing(cache, key)
     encoded = cache.map isa SubtreeRadixMap ? routing[1] : routing
     leaf = view.leaf[]

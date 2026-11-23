@@ -18,8 +18,6 @@ DocTestSetup = :(using MemoizedArrays)
 
 ## Install
 
-Install with Julia's package manager:
-
 ```julia
 using Pkg
 Pkg.add("MemoizedArrays")
@@ -27,12 +25,9 @@ Pkg.add("MemoizedArrays")
 
 ## Core idea
 
-Each array combines three components:
-- **Generator** the function or closure connecting the indexes of an array to their desired values.
-- **Map:** coordinate lookup and storage.
-- **Cache:** manages the generation and eviction of values.
-
-Choose one of each below.
+- The **generator** computes a value from its coordinates.
+- The **map** locates and stores cache entries.
+- The **cache** manages generation, retention, and concurrent access.
 
 ```@raw html
 <iframe src="assets/overview.html" title="Cache and map choices"
@@ -51,6 +46,4 @@ values[2, 3]  # Compute on first access.
 values[2, 3]  # Reuses the stored result.
 ```
 
-The map (`ArrayMap`) specifies the type of value type, array type and size; the cache (`MemoizedArray`) controls generation of values, their retention and concurrency.
-
-See [Examples](examples.md) for other cache and map combinations and functionalities. The [API reference](api.md) documents constructors, domains and array operations.
+[User guide](guide.md) · [API reference](api.md) · [Benchmarks](benchmarks.md)

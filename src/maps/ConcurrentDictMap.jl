@@ -33,7 +33,7 @@ function concurrent_dict_map(kind, ::Type{V}, domain::NTuple{N,Any}; capacity::I
         T = Union{Empty,Generating,GenerationFailure,S}
         registry = nothing
     else
-        T = Union{Empty,Generating,GenerationFailure,GenerateWait{S},Relocated,SharedLRUEntry{S,NTuple{N,Int}}}
+        T = Union{Empty,Generating,GenerationFailure,GenerateWait{S},Relocated,shared_entry_type(S, NTuple{N,Int})}
         registry = Memory{ConcurrentHashRecord{T,N}}(undef, capacity)
     end
     count = nextpow(2, 4Threads.nthreads(:default))

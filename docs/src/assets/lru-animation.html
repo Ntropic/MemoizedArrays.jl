@@ -44,18 +44,18 @@ const ns='http://www.w3.org/2000/svg';
 function el(tag,attrs={},text='') { const e=document.createElementNS(ns,tag); for(const [k,v] of Object.entries(attrs)) e.setAttribute(k,v); e.textContent=text; return e; }
 const letters=['A','B','C','D','E','F'];
 const events=[[0,'A'],[0,'B'],[0,'C'],[1,'D'],[1,'E'],[1,'A'],[0,'D'],[0,'E']];
-const frames=[{queues:[[],[]],last:{},removed:[],route:[]}];
+const frames=[{queues:[[],[]],removed:[],route:[]}];
 for(const [q,key] of events) {
- const prior=frames.at(-1), s={queues:prior.queues.map(a=>a.slice()),last:{...prior.last},removed:[...prior.removed],q,key,route:['access']};
+ const prior=frames.at(-1), s={queues:prior.queues.map(a=>a.slice()),removed:prior.removed.filter(a=>a!==key),q,key,route:['access']};
  const index=s.queues[q].indexOf(key);
  if(index>=0) s.queues[q].splice(index,1);
  else if(s.queues[q].length===3) {
-  const victim=s.queues[q].shift(), keep=s.last[victim]!==q;
-  s.victim=victim; s.victimQueue=s.last[victim];
-  s.route.push('version','hint',keep?'keep':'claim');
+  const victim=s.queues[q].shift(), keep=s.queues.some(queue=>queue.includes(victim));
+  s.victim=victim;
+  s.route.push('version','members',keep?'keep':'claim');
   if(!keep){s.removed.push(victim);s.route.push('remove');}
  }
- s.queues[q].push(key); s.last[key]=q;
+ s.queues[q].push(key);
  frames.push(s);
 }
 let step=0,timer=null,phases=[];
@@ -65,9 +65,9 @@ for(let q=0;q<2;q++) { const x=q?190:30; for(let i=0;i<3;i++)document.querySelec
 const logicNodes={};
 const logic=document.querySelector('#logic');
 function logicBox(id,x,y,w,text){const g=el('g',{class:'logic'});g.append(el('rect',{x,y,width:w,height:30,rx:3}),el('text',{x:x+w/2,y:y+15},text));logic.append(g);logicNodes[id]=g;}
-logicBox('access',355,15,280,'Read → newest; stamp last_access');
+logicBox('access',355,15,280,'Read → newest in this queue');
 logicBox('version',355,70,280,'Queue full? Check oldest version');
-logicBox('hint',355,125,280,'Current hint names another queue?');
+logicBox('members',355,125,280,'Does another queue hold the entry?');
 logicBox('keep',355,235,130,'Drop reference');
 logicBox('claim',505,180,130,'Claim entry');
 logicBox('remove',505,235,130,'Remove mapping');
@@ -86,12 +86,12 @@ function render(s=frames[step], hideNew=false){
  }
  for(const [id,g] of Object.entries(logicNodes))g.setAttribute('class','logic'+(s.route.includes(id)?' active':''));
  logicNodes.version.lastChild.textContent=s.victim?`Oldest ${s.victim}: same live version ✓`:'Queue full? Check oldest version';
- logicNodes.hint.lastChild.textContent=s.victim?`${s.victim}.last_access = Q${s.victimQueue+1}; another queue?`:'Current hint names another queue?';
+ logicNodes.members.lastChild.textContent=s.victim?`${s.victim}: does another queue still hold it?`:'Does another queue hold the entry?';
  for(const id of ['arrows','zoom','detail'])document.getElementById(id).replaceChildren();
  if(s.key){
   const c=cells[s.key],d=document.querySelector('#detail');
   document.querySelector('#zoom').append(el('line',{class:'zoom',x1:c.x+36,y1:c.y,x2:155,y2:40}),el('line',{class:'zoom',x1:c.x+36,y1:c.y+36,x2:155,y2:115}));
-  d.append(el('rect',{x:155,y:40,width:170,height:75,class:'active'}),el('text',{x:240,y:56},`Entry ${s.key} · value = …`),el('text',{x:240,y:80},`last_access: Q${s.last[s.key]+1}`),el('text',{x:240,y:101},'version v'));
+  d.append(el('rect',{x:155,y:40,width:170,height:75,class:'active'}),el('text',{x:240,y:56},`Entry ${s.key} · value = …`),el('text',{x:240,y:80},`Queue memberships: ${s.queues.filter(queue=>queue.includes(s.key)).length}`),el('text',{x:240,y:101},'version v'));
   const x=s.q?244:84;
   document.querySelector('#arrows').append(el('path',{d:`M ${x} 190 Q ${x} 145 ${c.x+18} ${c.y+36}`, 'marker-end':'url(#arrow)'}));
  }

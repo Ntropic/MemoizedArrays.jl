@@ -72,7 +72,7 @@ def lru_queues():
                  0.4, 0.4, name, BLUE if name == "A" else GRID, name == "A")
     tile(ax, 3.05, 2.95, 3.05, 0.95, color=BLUE, selected=True)
     label(ax, 4.575, 3.69, "Entry A: value = …", BLUE)
-    label(ax, 4.575, 3.37, "last_access: Q₂, version v", CENTRAL)
+    label(ax, 4.575, 3.37, "2 queue memberships, version v", CENTRAL)
     arrow(ax, (1.75, 3.25), (3.05, 3.25))
     for x, name, values in ((0.5, "Q₁", ("A", "B", "C")),
                             (4.05, "Q₂", ("D", "E", "A"))):
@@ -90,8 +90,8 @@ def lru_queues():
                             (4.8, "Q₂", "E"), (5.8, "Q₂", "A")):
         ax.plot(x, 0.78, "o", color=BLUE if entry == "A" else GRID, markersize=4)
         label(ax, x, 0.48, queue + ": " + entry, size=10)
-    label(ax, 3.3, 0.14, "Final access to A stamps Q₂; Q₁'s ordering stays unchanged.", size=10)
-    save(fig, "lru-queues.svg", "Square map slots and small queue references share entry A; the timeline explains each queue's order and A's last-access hint")
+    label(ax, 3.3, 0.14, "Final access to A adds Q₂'s membership.", size=10)
+    save(fig, "lru-queues.svg", "A shared map entry with two queue memberships and separate queue orders")
 
 
 def lru_eviction():
@@ -100,20 +100,20 @@ def lru_eviction():
         tile(ax, 0.1, y, 3.8, 0.55, text, color, True)
     box(4.1, "Q₁ selects its oldest reference")
     box(3.25, "Same live entry version?")
-    box(2.4, "Current-version hint\nnames another queue?")
-    box(1.55, "Exclusive claim succeeds?")
+    box(2.4, "Does another queue\nstill hold the entry?")
+    box(1.55, "Claim final membership")
     box(0.55, "Remove map entry\nReuse or release it", CENTRAL)
     for top, bottom, text in ((4.1, 3.8, ""), (3.25, 2.95, "Yes"),
-                              (2.4, 2.1, "No"), (1.55, 1.1, "Yes")):
+                              (2.4, 2.1, "No"), (1.55, 1.1, "")):
         arrow(ax, (2, top), (2, bottom))
         label(ax, 2.35, (top + bottom) / 2, text, size=10)
     tile(ax, 4.65, 2.25, 1.85, 0.9, "Drop only Q₁'s\nreference\nKeep map as is", CENTRAL, True)
-    for y, answer in ((3.525, "No"), (2.675, "Yes"), (1.825, "No")):
+    for y, answer in ((3.525, "No"), (2.675, "Yes")):
         ax.plot([3.9, 4.4, 4.4], [y, y, 2.7], color=CENTRAL, lw=1.3)
         label(ax, 4.15, y + 0.15, answer, CENTRAL, size=10)
     arrow(ax, (4.4, 2.7), (4.65, 2.7), CENTRAL)
     label(ax, 3.3, 0.2, "Reusing an entry changes its version; old references become stale.", size=10)
-    save(fig, "lru-eviction.svg", "Compact eviction flow checks version, last-access hint and exclusive claim")
+    save(fig, "lru-eviction.svg", "Eviction checks the entry version and removes only the last queue membership")
 
 
 if __name__ == "__main__":

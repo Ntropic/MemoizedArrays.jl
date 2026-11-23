@@ -283,32 +283,33 @@ end
 
 # Concurrent Memoized leaves remain valid when insertion creates new ancestors.
 
-@testset "Tree structure permits insertion peers and excludes pruning" begin
+@testset "Tree structure permits shared and exclusive access" begin
     gate = JA.TreeStructure()
     entered, release = Channel{Nothing}(1), Base.Event()
-    inserting = @async JA.tree_inserting(gate) do
+    inserting = @async JA.with_shared_structure(gate) do
         put!(entered, nothing)
         wait(release)
     end
     take!(entered)
-    @test JA.tree_inserting(() -> 7, gate) == 7
+    @test JA.with_shared_structure(() -> 7, gate) == 7
     pruning = @async lock(gate) do
-        @test (@atomic :acquire gate.inserting) == 0
+        @test (@atomic :acquire gate.shared) == 0
         lock(gate) do
             @test gate.depth == 2
+            @test JA.with_shared_structure(() -> 7, gate) == 7
         end
     end
     try
-        @test timedwait(() -> (@atomic :acquire gate.pruning), 5) === :ok
+        @test timedwait(() -> (@atomic :acquire gate.exclusive) !== nothing, 5) === :ok
         @test !istaskdone(pruning)
     finally
         notify(release)
     end
     wait(inserting)
     wait(pruning)
-    @test_throws ErrorException JA.tree_inserting(() -> error("insertion failed"), gate)
-    @test (@atomic :acquire gate.inserting) == 0
-    @test !(@atomic :acquire gate.pruning)
+    @test_throws ErrorException JA.with_shared_structure(() -> error("insertion failed"), gate)
+    @test (@atomic :acquire gate.shared) == 0
+    @test (@atomic :acquire gate.exclusive) === nothing
 end
 
 @testset "Concurrent tree completion survives ancestor insertion" begin
@@ -512,6 +513,53 @@ end
     end
 end
 
+@testset "Sibling tree leaves retire together and the last branch collapses" begin
+    for Config in (RadixMap, SubtreeRadixMap)
+        cache = LRUMemoizedArray(identity, Config{Int}(unbound(1); block_shape=(16,));
+            capacity=4, concurrent=true, queues=4)
+        handles = queue_handles(cache)
+        handles[1][512] = -1
+        victims = [512 + 16i for i in 1:4]
+        for (handle, key) in zip(handles, victims)
+            @test handle[key] == key
+        end
+        map = cache.map
+        survivor = JA.map_lookup(cache, (512,))[4]
+        link = JA.root_link(map)
+        parent = JA.slot_entry(link)
+        while parent.level > 1
+            address = JA.tree_address(map, survivor.prefix, parent.level)
+            link = memoryref(parent.children, address)
+            parent = JA.slot_entry(link)
+        end
+        @test (@atomic :acquire parent.used) == 5
+        # A competing generation can have reclaimed a leaf just before retirement.
+        live = JA.map_lookup(cache, (first(victims),))[4]
+        JA.retire_leaf!(map, live)
+        @test (@atomic :acquire parent.used) == 5
+        @test isready(cache, first(victims))
+
+        # Two removals must finish while exclusive branch collapse is blocked.
+        tasks, completed = JA.with_shared_structure(map.structural) do
+            tasks = [Threads.@spawn(handles[i][512 + i]) for i in 1:2]
+            tasks, tree_lru_wait(() -> all(istaskdone, tasks))
+        end
+        @test completed === :ok
+        @test fetch.(tasks) == [513, 514]
+        @test (@atomic :acquire parent.used) == 3
+        survivors = [512, victims[3], victims[4]]
+        occupied = foldl(xor, (JA.tree_address(map, JA.map_routing(map, (k,)), 1) for k in survivors))
+        @test (@atomic :acquire parent.occupied) == occupied
+
+        tasks = [Threads.@spawn(handles[i][512 + i]) for i in 3:4]
+        @test fetch.(tasks) == [515, 516]
+        @test JA.slot_entry(link) === survivor
+        @test all(k -> JA.map_lookup(cache, (k,))[4] === nothing, victims)
+        @test handles[1][512] == -1 && all(k -> isready(cache, k), 513:516)
+        @test JA.resident_count(cache) == 4
+    end
+end
+
 @testset "Subtree central leaf survives growth and value eviction" begin
     for center in (-0.5, 0.5), kind in (:memoized, :lru)
         map_spec = ((V, domain) -> SubtreeRadixMap{V}(domain; block_shape=(4, 8), center))
@@ -595,6 +643,56 @@ end
         @test (@atomic :acquire other.retention.count) == (cross_leaf ? 3 : 2)
         @test JA.resident_count(cache) == 4
     end
+end
+
+@testset "A resident tree read defers pruning until entry reuse" begin
+    for Config in (RadixMap, SubtreeRadixMap)
+        cache = LRUMemoizedArray(+, Config{Int}(unbound(2); block_shape=(8, 8));
+            capacity=2, concurrent=true, queues=2)
+        a, b = queue_handles(cache)
+        @test a[64, 0] == 64 && b[0, 0] == 0
+        old = JA.entry(cache, (64, 0))
+        leaf = JA.map_lookup(cache, (64, 0))[4]
+        request, completed = lock(cache.map.structural) do
+            request = Threads.@spawn a[0, 0]
+            request, tree_lru_wait(() -> istaskdone(request))
+        end
+        @test completed === :ok
+        @test fetch(request) == 0
+        @test !isready(cache, 64, 0)
+        @test JA.map_lookup(cache, (64, 0))[4] === leaf
+        @test (@atomic :acquire leaf.retention.count) == 0
+        @test a[96, 0] == 96 && JA.entry(cache, (96, 0)) === old
+        @test JA.map_lookup(cache, (64, 0))[4] === nothing
+    end
+end
+
+@testset "Concurrent LRU membership with wide keys" begin
+    domain = (-8:16, -8:16, -8:16)
+    for config in (DictMap{Int}(domain), ExpandingArrayMap{Int}(domain; increment=4),
+            SubtreeRadixMap{Int}(domain; block_shape=(4, 4, 4)))
+        cache = LRUMemoizedArray(+, config; capacity=2, concurrent=true, queues=2)
+        a, b = queue_handles(cache)
+        firstkey, secondkey, thirdkey = (1, 0, 0), (1, 0, 2), (1, 0, 4)
+        @test a[firstkey...] == 1 && b[secondkey...] == 3
+        old = JA.entry(cache, JA.cache_key(cache, firstkey))
+        @test a[secondkey...] == 3 && !isready(cache, firstkey...)
+        @test a[thirdkey...] == 5
+        @test JA.entry(cache, JA.cache_key(cache, thirdkey)) === old
+        @test !JA.private_join!(cache, b.queue, old, JA.cache_key(cache, firstkey))
+    end
+end
+
+@testset "Concurrent LRU shares the entry until the last queue drops it" begin
+    cache = LRUMemoizedArray(identity, ArrayMap{Int}((8,)); capacity=4, concurrent=true, queues=4)
+    handles = queue_handles(cache)
+    @test handles[1][1] == 1
+    entry = JA.entry(cache, 1)
+    @test fetch.([Threads.@spawn(h[1]) for h in handles[2:end]]) == [1, 1, 1]
+    @test JA.private_members(handles[1].queue, JA.private_state(entry)) == 4
+    @test fetch.([Threads.@spawn(handles[i][i+1]) for i in eachindex(handles)]) == [2, 3, 4, 5]
+    @test !isready(cache, 1)
+    check_private_queues(cache)
 end
 
 @testset "Existing tree leaf retains generation and conversion failures" begin
@@ -1206,50 +1304,58 @@ end
     @test JA.resident_count(cache) == 2
 end
 
-# Manual values have separate entries and consume no eviction capacity.
-@testset "Other queues keep stale references" begin
+@testset "Concurrent assignment preserves existing memberships" begin
     for config in pinned_configs(Int)
         cache = LRUMemoizedArray(identity,config;capacity=4,queues=2,concurrent=true)
         a,b = queue_handles(cache)
         @test a[1] == b[1] == 1
         old = JA.entry(cache,JA.cache_key(cache,(1,)))
         oldcount,oldest,newest = b.queue.count,b.queue.oldest,b.queue.newest
-        a[1] = 100
+        @test_throws ArgumentError a[1] = 100
         @test (b.queue.count,b.queue.oldest,b.queue.newest) == (oldcount,oldest,newest)
         @test b.queue.entries[oldest] === old
-        @test b[1] == 100
+        @test a[1] == b[1] == 1
+        @test JA.private_members(b.queue, JA.private_state(old)) == 2
         @test b.queue.count == oldcount
+        a[0] = 100
         for i in 2:64
             a[2i-1]
             b[2i]
         end
-        @test a[1] == b[1] == 100
+        @test a[0] == b[0] == 100
     end
 end
 
-@testset "Assignment waits for generation" begin
+@testset "Concurrent assignment rejects an in-flight slot" begin
     entered,release = Base.Event(),Base.Event()
     cache = LRUMemoizedArray(i -> (notify(entered); wait(release); [i]),
         ArrayMap{Vector{Int}}((2,));capacity=2,queues=2,concurrent=true)
     a,b = queue_handles(cache)
     owner = Threads.@spawn a[1]
     wait(entered)
-    setter = Threads.@spawn (b[1] = [99])
-    ref = JA.map_slot(cache.map,1,nothing)
-    while !(JA.slot_entry(ref) isa JA.GenerateWait)
-        yield()
+    setter = Threads.@spawn test_result(() -> (b[1] = [99]))
+    try
+        @test timedwait(() -> istaskdone(setter), 5; pollint=0.001) === :ok
+    finally
+        notify(release)
     end
-    notify(release)
     @test fetch(owner) == [1]
-    @test fetch(setter) == [99]
-    @test a[1] == b[1] == [99]
+    @test fetch(setter) isa ArgumentError
+    @test a[1] == b[1] == [1]
+
+    failed = LRUMemoizedArray(_ -> error("failed"), ArrayMap{Int}((1,));
+        capacity=1, queues=1, concurrent=true)
+    h = queue_handle(failed, 1)
+    @test_throws ErrorException h[1]
+    @test_throws ArgumentError h[1] = 1
+    @test_throws ErrorException h[1]
 end
 
 @testset "Concurrent pinning and eviction" begin
     for config in pinned_configs(Int)
         cache = LRUMemoizedArray(identity,config;capacity=8,queues=4,concurrent=true)
         handles = queue_handles(cache)
-        foreach(h -> h[0], handles)
+        handles[1][0] = 0
         tasks = map(1:4) do q
             Threads.@spawn begin
                 h, valid = handles[q], true
@@ -1266,6 +1372,31 @@ end
         @test all(fetch.(tasks))
         @test all(q -> handles[q][q] == -q,1:4)
         @test JA.entry(cache, JA.cache_key(cache, (0,))).explicit
+    end
+end
+
+@testset "Queue-local last leaf survives eviction and replacement" begin
+    for Map in (RadixMap, SubtreeRadixMap), options in ((;), (;cache_last_leaf=false))
+        config = Map{Int}((-128:128,); block_shape=(8,), options...)
+        cache = LRUMemoizedArray(identity, config; concurrent=true, queues=2, capacity=2)
+        owner, observer = queue_handles(cache)
+        @test config.cache_last_leaf == isempty(options)
+        @test !isready(observer, 0)
+        @test owner[64] == 64 && isready(observer, 64)
+        @test observer.queue.count == 0
+        remembered = @atomic :acquire observer.queue.last_leaf
+        @test (remembered !== nothing) == config.cache_last_leaf
+        @test owner[-64] == -64 && !isready(observer, 64)
+        @test owner[65] == 65 && isready(observer, 65)
+        @test observer[65] == 65
+        if config.cache_last_leaf
+            @test (@atomic :acquire observer.queue.last_leaf) !== remembered
+        end
+        @test owner[1] == 1 && isready(cache, 65)
+        @test observer[2] == 2 && !isready(cache, 65)
+        @test_throws BoundsError observer[129]
+        @test_throws BoundsError isready(observer, -129)
+        check_private_queues(cache)
     end
 end
 

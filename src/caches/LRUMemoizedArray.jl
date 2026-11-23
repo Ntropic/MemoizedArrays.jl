@@ -1,15 +1,17 @@
 # Bounded cache construction and access. Queue code owns order and entry reuse.
 """
-    LRUMemoizedArray(generator, map; capacity, concurrent=false, queues=nothing)
+    LRUMemoizedArray(generator, map; capacity, concurrent=false, queues=nothing, likely_repeat=false)
 
-Generate values on demand with bounded retention. Capacity must be positive and fit UInt32 entry IDs.
-Serial access uses one exact LRU queue. Concurrent access uses queue handles;
-queues default to `Threads.nthreads(:default)` and their positive count must divide capacity.
-Ordering is exact within each queue and approximate across queues.
-Manual assignment creates a pinned entry outside the pool and capacity; pinned reads
-skip queue updates. Concurrent assignment uses a queue handle.
+Retain up to `capacity` generated values in LRU order. Capacity must be positive and fit in `UInt32`.
+Set `likely_repeat=true` for consecutive scalar reads of the same coordinate. This checks the queue’s newest entry first.
+
+Concurrent callers use queue handles. The queue count defaults to `Threads.nthreads(:default)` and must divide capacity.
+Each queue tracks its own LRU order. A generated value stays cached until its last queue drops it.
+
+Assignment pins a value outside the capacity limit. A concurrent handle can assign to empty or pinned coordinates.
+Assigning to a generated or in-flight coordinate through a handle throws `ArgumentError`.
 """
-struct LRUMemoizedArray{V,N,M,G,D,Q,Concurrent} <: AbstractMemoizedArray{V,N,M}
+struct LRUMemoizedArray{V,N,M,G,D,Q,Concurrent,LikelyRepeat} <: AbstractMemoizedArray{V,N,M}
     map::M
     generator::G
     domain::D
@@ -17,12 +19,12 @@ struct LRUMemoizedArray{V,N,M,G,D,Q,Concurrent} <: AbstractMemoizedArray{V,N,M}
 end
 
 Base.@constprop :aggressive function LRUMemoizedArray(generator, config::MapConfig; capacity::Int,
-    concurrent::Bool=false, queues::Union{Nothing,Int}=nothing)
-    return LRUMemoizedArray(generator, config, Val(concurrent); capacity, queues)
+    concurrent::Bool=false, queues::Union{Nothing,Int}=nothing, likely_repeat::Bool=false)
+    return LRUMemoizedArray(generator, config, Val(concurrent); capacity, queues, likely_repeat)
 end
 
 function LRUMemoizedArray(generator, config::MapConfig{V}, ::Val{Concurrent}; capacity::Int,
-    queues::Union{Nothing,Int}=nothing) where {V,Concurrent}
+    queues::Union{Nothing,Int}=nothing, likely_repeat::Bool=false) where {V,Concurrent}
     if capacity < 1
         throw(ArgumentError("capacity must be positive"))
     end
@@ -37,15 +39,25 @@ function LRUMemoizedArray(generator, config::MapConfig{V}, ::Val{Concurrent}; ca
         if !(config isa Union{ArrayMapConfig,ExpandingArrayMapConfig,DictMapConfig,RadixMapConfig,SubtreeRadixMapConfig})
             throw(ArgumentError("unsupported concurrent LRUMemoizedArray config"))
         end
-        map, domain = if config isa Union{DictMapConfig,RadixMapConfig,SubtreeRadixMapConfig}
+        map, domain = if config isa Union{RadixMapConfig,SubtreeRadixMapConfig}
+            make_cache_map(SharedLRUEntry, V, config; concurrent=true, capacity, queues=count)
+        elseif config isa DictMapConfig
             make_cache_map(SharedLRUEntry, V, config; concurrent=true, capacity)
         else
             make_cache_map(SharedLRUEntry, V, config; concurrent=true)
         end
         quota = capacity ÷ count
         key = queue_key(map)
-        E = SharedLRUEntry{concurrent_value_type(V),typeof(key)}
-        eviction = MultiQueue([PrivateLRUQueue(E, key, i, quota, capacity, count) for i in 1:count])
+        E = shared_entry_type(concurrent_value_type(V),typeof(key))
+        last_leaf = if map isa ConcurrentTreeMap && config.cache_last_leaf
+            map isa ConcurrentSubtreeRadixMap ? map.central_leaf : map.empty_node
+        else
+            nothing
+        end
+        # Positions index the local queue. Entry IDs still span the entire cache.
+        position_type = quota <= typemax(UInt16) ? UInt16 : UInt32
+        Q = PrivateLRUQueue{E,typeof(last_leaf),position_type}
+        eviction = MultiQueue(Q[Q(key, i, quota, capacity, count, last_leaf) for i in 1:count])
     else
         if queues !== nothing && queues != 1
             throw(ArgumentError("serial LRUMemoizedArray uses exactly one queue"))
@@ -53,7 +65,7 @@ function LRUMemoizedArray(generator, config::MapConfig{V}, ::Val{Concurrent}; ca
         map, domain = make_cache_map(SerialLRUEntry, V, config)
         eviction = SerialLRUQueue(typeof(map.empty), capacity)
     end
-    return LRUMemoizedArray{V,length(domain),typeof(map),typeof(generator),typeof(domain),typeof(eviction),Concurrent}(
+    return LRUMemoizedArray{V,length(domain),typeof(map),typeof(generator),typeof(domain),typeof(eviction),Concurrent,likely_repeat}(
         map, generator, domain, eviction)
 end
 
@@ -106,6 +118,29 @@ struct QueueHandle{V,N,M<:Union{ConcurrentArrayMap,ConcurrentExpandingArrayMap,C
     queue::Q
 end
 
+Base.@propagate_inbounds last_entry(cache::LRUMemoizedArray{V,N,M,G,D,Q,false}, indices) where {V,N,M,G,D,Q} =
+    last_entry(cache, cache.eviction, indices)
+Base.@propagate_inbounds last_entry(handle::QueueHandle, indices) = last_entry(handle.cache, handle.queue, indices)
+
+Base.@propagate_inbounds function last_entry(cache::LRUMemoizedArray{V,N,M,G,D,Q,Concurrent,LikelyRepeat}, queue, indices) where {V,N,M,G,D,Q,Concurrent,LikelyRepeat}
+    LikelyRepeat || return nothing
+    index = queue.newest
+    index == 0 && return nothing
+    stored = @inbounds queue.entries[index]
+    # Queue membership keeps this key and value live throughout the read.
+    key = if Concurrent
+        @atomic :acquire stored.key
+    elseif cache.map isa LRUDictMap
+        stored.key.coordinates
+    else
+        stored.key
+    end
+    return key == cache_key(cache, indices) ? stored : nothing
+end
+
+@inline ready_value(::QueueHandle{V}, stored::SharedLRUEntry) where V =
+    decode_value(V, (@atomic :acquire stored.value))::V
+
 """
     queue_handle(cache::LRUMemoizedArray, i)
 
@@ -155,7 +190,7 @@ Base.@propagate_inbounds map_lookup(handle::QueueHandle, indices::Tuple) = map_l
 @inline entry(handle::QueueHandle, key) = entry(handle.cache, key)
 @inline ready_entry(handle::QueueHandle, stored) = ready_entry(handle.cache, stored)
 @inline ready_entry(cache::LRUMemoizedArray{V,N,M,G,D,Q,true}, stored) where {V,N,M,G,D,Q} =
-    stored isa managed_stored_type(V, cache.eviction.queues[1])
+    stored isa SharedLRUEntry
 cache_get(::LRUMemoizedArray{V,N,M,G,D,Q,true}, key, indices::Tuple) where {V,N,M,G,D,Q} =
     throw(ArgumentError("use queue_handle(cache, i) or with_queue(f, cache) to request values"))
 @inline function cache_get(handle::QueueHandle, lookup, indices::Tuple)
@@ -185,17 +220,54 @@ Base.@propagate_inbounds cache_key(handle::QueueHandle{V,N,M}, key::NTuple{N,Int
 Base.@propagate_inbounds map_lookup(handle::QueueHandle{V,N,M}, key::NTuple{N,Int}) where {V,N,M<:Union{ConcurrentDictMap,ConcurrentTreeMap}} =
     map_lookup(handle.cache,key)
 
+# Detached leaves contain only empty slots. A populated slot thus proves that
+# the remembered leaf was live at the instant of the load.
+@inline function queue_tree_probe(handle, encoded)
+    map = handle.cache.map
+    leaf = @atomic :acquire handle.queue.last_leaf
+    if leaf !== nothing && leaf !== map.empty_node && tree_matches(map, encoded, leaf.prefix, 0)
+        slot = tree_result(leaf, tree_address(map, encoded, 0), Val(true))
+        stored = slot_entry(slot)
+        if stored !== EMPTY || permanent_leaf(map, leaf) || (@atomic :acquire leaf.retention.count) >= 0
+            return slot, stored
+        end
+    end
+    slot = tree_find(map, encoded, root_index(map, encoded), Val(true))
+    slot === nothing && return nothing, EMPTY
+    if leaf !== nothing
+        @atomic :release handle.queue.last_leaf = slot.leaf
+    end
+    return slot, slot_entry(slot)
+end
+
+Base.@propagate_inbounds function cache_get(handle::QueueHandle{V,N,M}, indices::NTuple{N,Int}) where {V,N,M<:ConcurrentTreeMap}
+    @boundscheck checkbounds(handle.cache, indices...)
+    encoded = encode_coordinates(indices, cache_offset(handle.cache))
+    slot, stored = queue_tree_probe(handle, encoded)
+    slot === nothing && return tree_handle_miss!(handle, indices, encoded)
+    # Recover the slot's element type after the lookup so misses avoid boxing.
+    ref = slot.reference
+    return private_get(handle.cache, handle.queue, ref, indices, indices, stored::eltype(ref.mem), slot.leaf)
+end
+
+@inline function entry(handle::QueueHandle{V,N,M}, key) where {V,N,M<:ConcurrentTreeMap}
+    return last(queue_tree_probe(handle, encode_coordinates(key, cache_offset(handle.cache))))
+end
+
 @inline function cache_get(handle::QueueHandle{V,N,M}, lookup, indices::Tuple) where {V,N,M<:ConcurrentTreeMap}
     key, routing, ref, leaf = lookup
     if ref === nothing
-        return tree_handle_miss!(handle, key, routing, indices)
+        return tree_handle_miss!(handle, key, routing)
     end
     return private_get(handle.cache, handle.queue, ref, key, indices, slot_entry(ref), leaf)
 end
 
-@noinline function tree_handle_miss!(handle, key, routing, indices)
+@noinline function tree_handle_miss!(handle, key, routing)
     slot = map_reserve!(handle.cache.map, key, routing, Val(true))
-    return private_get(handle.cache, handle.queue, slot, key, indices)
+    if (@atomic :acquire handle.queue.last_leaf) !== nothing
+        @atomic :release handle.queue.last_leaf = slot.leaf
+    end
+    return private_get(handle.cache, handle.queue, slot, key, key)
 end
 
 Base.size(handle::QueueHandle{V,N,M}) where {V,N,M<:ConcurrentExpandingArrayMap} = size(handle.cache)
@@ -239,29 +311,12 @@ end
         stored.explicit && return decode_value(V, (@atomic :acquire stored.value))::V
         index = @inbounds memoryref(q.positions,stored.id)[]
         if index != 0
-            # A fresh slot load follows this queue's earlier validated access.
-            # Its remembered incarnation therefore also identifies the key.
-            version = @inbounds memoryref(q.incarnations,index)[]
-            # Acquiring a replacement payload must precede the state check.
-            value = @atomic :acquire stored.value
-            valid = private_state(stored) == version
-        else
-            valid = false
+            # The local membership pins this entry until this queue drops it.
+            queue_touch!(q,index)
+        elseif !private_join!(cache,q,stored,key)
+            return private_miss!(cache,q,ref,key,indices,stored,allocation)::V
         end
-        if !valid
-            valid,value,version = private_snapshot(stored,key)
-            if !valid
-                return private_miss!(cache,q,ref,key,indices,stored,allocation)::V
-            end
-            if index == 0
-                private_add!(cache,q,stored,version)
-                return decode_value(V,value)::V
-            end
-            @inbounds memoryref(q.incarnations,index)[] = version
-        end
-        queue_touch!(q,index)
-        private_mark!(q,stored,version)
-        return decode_value(V,value)::V
+        return decode_value(V, (@atomic :acquire stored.value))::V
     end
     return private_miss!(cache,q,ref,key,indices,stored,allocation)::V
 end
@@ -301,17 +356,14 @@ end
     @atomic :release entry.key = key
     @atomic :release entry.value = outcome
     if index == 0
-        private_remember!(cache,q,entry,version,Val(true))
+        private_record!(cache,q,entry)
     else
-        # Reuse the victim's node directly: membership and count stay intact.
-        @inbounds memoryref(q.incarnations,index)[] = version
         queue_touch!(q,index)
-        private_mark!(q,entry,version)
     end
     # Publish while the incarnation remains exclusively claimed. Registered
     # waiters retain the value independently of subsequent entry reuse.
     managed_publish!(cache.map,ref,entry,outcome)
-    @atomic :release entry.state = version
+    @atomic :release entry.state = version | LRU_MEMBER
     return value
 end
 
@@ -347,10 +399,13 @@ end
             continue
         elseif stored isa managed_stored_type(V,q)
             stored.explicit && return decode_value(V, (@atomic :acquire stored.value))::V
-            valid,value,version = private_snapshot(stored,key)
-            if valid
-                private_remember!(cache,q,stored,version)
-                return decode_value(V,value)::V
+            index = @inbounds memoryref(q.positions,stored.id)[]
+            if index != 0
+                # This queue held the membership when we read the requested slot.
+                queue_touch!(q,index)
+                return decode_value(V, (@atomic :acquire stored.value))::V
+            elseif private_join!(cache,q,stored,key)
+                return decode_value(V, (@atomic :acquire stored.value))::V
             end
         end
         yield()
@@ -401,39 +456,15 @@ Base.@propagate_inbounds Base.setindex!(handle::QueueHandle, value, key::Cartesi
     setindex!(handle,value,Tuple(key)...)
 
 function private_set!(cache::LRUMemoizedArray{V},q,slot,key,value) where V
-    S = concurrent_value_type(V)
-    entry = managed_stored_type(V,q)(true,UInt32(0),UInt64(0),UInt64(0),key,encode_value(V,value))
+    entry = managed_stored_type(V,q)(true,UInt32(0),UInt64(0),key,encode_value(V,value))
     while true
         previous = slot_entry(slot)
-        if previous === GENERATING
-            pending = GenerateWait{S}()
-            claim = claim_slot!(cache.map,key,slot,GENERATING,pending)
-            slot = claimed_slot(slot,claim)
-            claim.success && wait_generated(V,pending.reference)
-        elseif previous isa GenerateWait{S}
-            wait_generated(V,previous.reference)
-        elseif previous isa managed_stored_type(V,q) && !previous.explicit
-            valid,_,version = private_snapshot(previous,key)
-            if valid
-                owned = @atomicreplace :acquire_release :acquire previous.state version => (version | 1)
-                if owned.success
-                    claim = claim_slot!(cache.map,key,slot,previous,entry)
-                    slot = claimed_slot(slot,claim)
-                    if claim.success
-                        # Other queues keep their references; incarnation checks reject them.
-                        index = @inbounds memoryref(q.positions,previous.id)[]
-                        index != 0 && private_unlink!(q,index)
-                        private_free!(q,previous,version)
-                        return value
-                    end
-                    @atomic :release previous.state = version
-                end
-            end
-        else
-            claim = claim_slot!(cache.map,key,slot,previous,entry)
-            slot = claimed_slot(slot,claim)
-            claim.success && return value
+        if previous !== EMPTY && !(previous isa managed_stored_type(V,q) && previous.explicit)
+            throw(ArgumentError("concurrent LRU assignment requires an empty slot or a pinned value"))
         end
+        claim = claim_slot!(cache.map,key,slot,previous,entry)
+        slot = claimed_slot(slot,claim)
+        claim.success && return value
         yield()
     end
 end

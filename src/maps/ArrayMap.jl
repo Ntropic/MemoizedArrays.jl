@@ -99,7 +99,7 @@ function concurrent_array_map(kind, ::Type{V}, shape) where V
     if kind === MemoizedEntry
         return ConcurrentArrayMap(Union{Empty,Generating,GenerationFailure,S}, shape)
     end
-    Stored = SharedLRUEntry{S,Int}
+    Stored = shared_entry_type(S, Int)
     return ConcurrentArrayMap(Union{Empty,Generating,GenerationFailure,GenerateWait{S},Stored}, shape)
 end
 
